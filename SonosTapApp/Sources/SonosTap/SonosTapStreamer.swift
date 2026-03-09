@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CoreAudio
 
 enum StreamState: String {
     case idle = "Idle"
@@ -14,23 +15,163 @@ class SonosTapStreamer: ObservableObject {
     @Published var isStreaming = false
     @Published var streamState: StreamState = .idle
     @Published var sonosVolume: Int = 30
+    @Published var volumeSyncEnabled = true
     
     private var audioteeProcess: Process?
     private var serverProcess: Process?
-    private var ffmpegProcess: Process?
     private var pipe: Pipe?
     
     private let audioteePath = "\(NSHomeDirectory())/Projects/audiotee/.build/arm64-apple-macosx/release/audiotee"
-    private let ffmpegPath = "/opt/homebrew/bin/ffmpeg"
     private let serverScriptPath = "\(NSHomeDirectory())/Projects/SonosTap/stream_server_aac.py"
     
+    // BlackHole volume monitoring (output device = BlackHole, silent locally)
+    private var blackholeDeviceID: AudioObjectID = kAudioObjectUnknown
+    private var volumeListenerRegistered = false
+    private var lastVolumeSync: Date = .distantPast
+    private let volumeSyncDebounce: TimeInterval = 0.1
+    
     init() {
-        // Fetch initial Sonos volume
+        findBlackholeDevice()
+        ensureBlackholeIsDefault()
+        
         DispatchQueue.global().async { [weak self] in
             let vol = self?.getSonosVolume() ?? 30
             DispatchQueue.main.async { self?.sonosVolume = vol }
         }
     }
+    
+    deinit {
+        removeVolumeListener()
+    }
+    
+    // MARK: - BlackHole Device Discovery
+    
+    private func findBlackholeDevice() {
+        var size: UInt32 = 0
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size)
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var devices = [AudioObjectID](repeating: 0, count: count)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devices)
+        
+        for dev in devices {
+            let uid = getDeviceUID(dev)
+            if uid == "BlackHole2ch_UID" {
+                blackholeDeviceID = dev
+                NSLog("SonosTap: Found BlackHole 2ch: \(dev)")
+                return
+            }
+        }
+        NSLog("SonosTap: WARNING - BlackHole 2ch not found!")
+    }
+    
+    private func getDeviceUID(_ deviceID: AudioObjectID) -> String {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var uid: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.size)
+        AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uid)
+        return uid as String
+    }
+    
+    private func ensureBlackholeIsDefault() {
+        guard blackholeDeviceID != kAudioObjectUnknown else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var current: AudioObjectID = 0
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &current)
+        
+        if current != blackholeDeviceID {
+            var bhID = blackholeDeviceID
+            AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, size, &bhID)
+            NSLog("SonosTap: Set BlackHole 2ch as default output (silent locally)")
+        }
+    }
+    
+    // MARK: - Volume Listener
+    
+    private func registerVolumeListener() {
+        guard blackholeDeviceID != kAudioObjectUnknown else { return }
+        guard !volumeListenerRegistered else { return }
+        
+        // BlackHole has master volume on element 0
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: 0
+        )
+        
+        let err = AudioObjectAddPropertyListenerBlock(blackholeDeviceID, &addr, DispatchQueue.main) { [weak self] _, _ in
+            self?.handleVolumeChange()
+        }
+        
+        if err == noErr {
+            NSLog("SonosTap: Volume listener registered on BlackHole master")
+        } else {
+            NSLog("SonosTap: Failed to register volume listener: \(err)")
+        }
+        
+        volumeListenerRegistered = true
+    }
+    
+    private func removeVolumeListener() {
+        guard blackholeDeviceID != kAudioObjectUnknown else { return }
+        guard volumeListenerRegistered else { return }
+        
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: 0
+        )
+        AudioObjectRemovePropertyListenerBlock(blackholeDeviceID, &addr, DispatchQueue.main) { _, _ in }
+        
+        volumeListenerRegistered = false
+    }
+    
+    private func handleVolumeChange() {
+        guard volumeSyncEnabled else { return }
+        
+        let now = Date()
+        guard now.timeIntervalSince(lastVolumeSync) > volumeSyncDebounce else { return }
+        lastVolumeSync = now
+        
+        // Read BlackHole master volume (element 0)
+        var vol: Float32 = 0
+        var volSize = UInt32(MemoryLayout<Float32>.size)
+        
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: 0
+        )
+        
+        AudioObjectGetPropertyData(blackholeDeviceID, &addr, 0, nil, &volSize, &vol)
+        
+        let sonosTarget = Int(round(vol * 100.0))
+        
+        NSLog("SonosTap: Volume sync: \(vol) -> Sonos \(sonosTarget)%")
+        
+        DispatchQueue.main.async {
+            self.sonosVolume = sonosTarget
+        }
+        
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            self?.setSonosVolume(sonosTarget)
+        }
+    }
+    
+    // MARK: - Streaming
     
     func start() {
         guard !isStreaming else { return }
@@ -40,22 +181,20 @@ class SonosTapStreamer: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             
-            // Kill anything on port
             self.killPort(self.port)
             usleep(500_000)
             
-            // Pipe: audiotee stdout -> python stdin
+            self.ensureBlackholeIsDefault()
+            
             let audioPipe = Pipe()
             self.pipe = audioPipe
             
-            // 1. audiotee captures system audio
             let audiotee = Process()
             audiotee.executableURL = URL(fileURLWithPath: self.audioteePath)
             audiotee.arguments = ["--stereo", "--sample-rate", "48000"]
             audiotee.standardOutput = audioPipe
             audiotee.standardError = FileHandle.nullDevice
             
-            // 2. Python AAC streaming server
             let server = Process()
             server.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             server.arguments = ["python3", self.serverScriptPath]
@@ -72,22 +211,17 @@ class SonosTapStreamer: ObservableObject {
                 return
             }
             
-            // Wait for server startup
             usleep(3_000_000)
             
-            // Get our LAN IP
             let lanIP = self.getLANIP() ?? "10.10.0.153"
-            
-            // Tell Sonos to play
             let streamURL = "x-rincon-mp3radio://\(lanIP):\(self.port)/stream.aac"
             self.sonosSetURI(streamURL)
             usleep(500_000)
             self.sonosPlay()
             
-            // Audio taps capture at system level - no need to mute
-            // User controls Mac volume independently
-            
             DispatchQueue.main.async {
+                self.registerVolumeListener()
+                self.handleVolumeChange()
                 self.isStreaming = true
                 self.streamState = .streaming
             }
@@ -99,19 +233,15 @@ class SonosTapStreamer: ObservableObject {
         
         DispatchQueue.main.async { self.streamState = .stopping }
         
-        // Stop Sonos
+        removeVolumeListener()
         sonosStop()
         
-        // Kill processes
         audioteeProcess?.terminate()
         serverProcess?.terminate()
-        ffmpegProcess?.terminate()
         audioteeProcess = nil
         serverProcess = nil
-        ffmpegProcess = nil
         pipe = nil
         
-        // Kill orphaned ffmpeg
         let kill = Process()
         kill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
         kill.arguments = ["-f", "ffmpeg.*aac.*pipe"]
@@ -128,35 +258,12 @@ class SonosTapStreamer: ObservableObject {
     func adjustVolume(delta: Int) {
         DispatchQueue.global().async { [weak self] in
             guard let self = self else { return }
-            let current = self.getSonosVolume()
-            let newVol = max(0, min(100, current + delta))
+            let newVol = max(0, min(100, self.sonosVolume + delta))
             self.setSonosVolume(newVol)
             DispatchQueue.main.async {
                 self.sonosVolume = newVol
             }
         }
-    }
-    
-    // MARK: - System Audio
-    
-    private func getCurrentVolume() -> Int {
-        let task = Process()
-        let out = Pipe()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        task.arguments = ["-e", "output volume of (get volume settings)"]
-        task.standardOutput = out
-        try? task.launch()
-        task.waitUntilExit()
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        return Int(String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "50") ?? 50
-    }
-    
-    private func setSystemVolume(_ vol: Int) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        task.arguments = ["-e", "set volume output volume \(vol)"]
-        try? task.launch()
-        task.waitUntilExit()
     }
     
     // MARK: - Sonos UPnP
@@ -223,7 +330,7 @@ class SonosTapStreamer: ObservableObject {
         """)
     }
     
-    private func getSonosVolume() -> Int {
+    func getSonosVolume() -> Int {
         let resp = sonosRenderingSOAP(action: "GetVolume", body: """
         <u:GetVolume xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">
         <InstanceID>0</InstanceID><Channel>Master</Channel></u:GetVolume>
@@ -245,7 +352,6 @@ class SonosTapStreamer: ObservableObject {
     // MARK: - Helpers
     
     private func getLANIP() -> String? {
-        // Use route to find the interface that reaches the Sonos
         let route = Process()
         let routeOut = Pipe()
         route.executableURL = URL(fileURLWithPath: "/sbin/route")
@@ -256,7 +362,6 @@ class SonosTapStreamer: ObservableObject {
         route.waitUntilExit()
         let routeStr = String(data: routeOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         
-        // Extract interface name
         var iface = "en0"
         for line in routeStr.components(separatedBy: "\n") {
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -266,7 +371,6 @@ class SonosTapStreamer: ObservableObject {
             }
         }
         
-        // Get IP of that interface
         let task = Process()
         let out = Pipe()
         task.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")

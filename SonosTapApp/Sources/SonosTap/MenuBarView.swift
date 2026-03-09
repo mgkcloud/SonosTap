@@ -33,7 +33,7 @@ struct MenuBarView: View {
         case .streaming:
             Label("Streaming to Sonos", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
-            Text("AAC 256kbps \u{2022} audiotee \u{2192} Sonos")
+            Text("AAC 256kbps via Proxy Audio Device")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         case .stopping:
@@ -43,9 +43,16 @@ struct MenuBarView: View {
         
         Divider()
         
-        // Volume
-        Text("Sonos Volume: \(streamer.sonosVolume)%")
-            .font(.caption)
+        // Volume with sync indicator
+        HStack {
+            Text("Sonos Volume: \(streamer.sonosVolume)%")
+                .font(.caption)
+            if streamer.volumeSyncEnabled {
+                Text("(synced)")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+        }
         
         Button {
             streamer.adjustVolume(delta: 5)
@@ -60,6 +67,9 @@ struct MenuBarView: View {
             Label("Volume Down", systemImage: "speaker.minus.fill")
         }
         .keyboardShortcut("-")
+        
+        Toggle("Keyboard Volume Sync", isOn: $streamer.volumeSyncEnabled)
+            .font(.caption)
         
         Divider()
         

@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+*.o
+*.d
+*.dia
+*.pcm
+DerivedData/
+__pycache__/
+*.pyc
+.DS_Store
+*.dSYM/
+ModuleCache/
+build.db
+*.lock
