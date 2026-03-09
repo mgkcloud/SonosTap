@@ -8,8 +8,17 @@ struct SonosTapApp: App {
         MenuBarExtra {
             MenuBarView(streamer: streamer)
         } label: {
-            Image(systemName: streamer.isStreaming ? "speaker.wave.2.fill" : "speaker.slash")
-                .symbolRenderingMode(.hierarchical)
+            switch streamer.streamState {
+            case .idle:
+                Image(systemName: "speaker.slash")
+                    .symbolRenderingMode(.hierarchical)
+            case .connecting, .stopping:
+                Image(systemName: "speaker.badge.exclamationmark")
+                    .symbolRenderingMode(.hierarchical)
+            case .streaming:
+                Image(systemName: "speaker.wave.2.fill")
+                    .symbolRenderingMode(.hierarchical)
+            }
         }
         .menuBarExtraStyle(.menu)
     }

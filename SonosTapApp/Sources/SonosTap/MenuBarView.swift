@@ -18,18 +18,27 @@ struct MenuBarView: View {
             )
         }
         .keyboardShortcut("s")
+        .disabled(streamer.streamState == .connecting || streamer.streamState == .stopping)
         
         Divider()
         
         // Status
-        if streamer.isStreaming {
-            Label("Streaming to Sonos", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
-            Text("Codec: AAC 256kbps")
-                .font(.caption)
-        } else {
+        switch streamer.streamState {
+        case .idle:
             Label("Not streaming", systemImage: "minus.circle")
                 .foregroundStyle(.secondary)
+        case .connecting:
+            Label("Connecting to Sonos...", systemImage: "antenna.radiowaves.left.and.right")
+                .foregroundStyle(.orange)
+        case .streaming:
+            Label("Streaming to Sonos", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+            Text("AAC 256kbps \u{2022} audiotee \u{2192} Sonos")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .stopping:
+            Label("Stopping...", systemImage: "hourglass")
+                .foregroundStyle(.orange)
         }
         
         Divider()
@@ -54,7 +63,6 @@ struct MenuBarView: View {
         
         Divider()
         
-        // Info
         Text("Sonos: \(streamer.sonosIP)")
             .font(.caption)
             .foregroundStyle(.secondary)

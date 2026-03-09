@@ -1,16 +1,23 @@
 import Foundation
 import Combine
 
+enum StreamState: String {
+    case idle = "Idle"
+    case connecting = "Connecting..."
+    case streaming = "Streaming"
+    case stopping = "Stopping..."
+}
+
 class SonosTapStreamer: ObservableObject {
     let sonosIP = "10.10.0.76"
     let port = 8889
     @Published var isStreaming = false
+    @Published var streamState: StreamState = .idle
     @Published var sonosVolume: Int = 30
     
     private var audioteeProcess: Process?
     private var serverProcess: Process?
     private var ffmpegProcess: Process?
-    private var savedVolume: Int = 50
     private var pipe: Pipe?
     
     private let audioteePath = "\(NSHomeDirectory())/Projects/audiotee/.build/arm64-apple-macosx/release/audiotee"
@@ -28,11 +35,10 @@ class SonosTapStreamer: ObservableObject {
     func start() {
         guard !isStreaming else { return }
         
+        DispatchQueue.main.async { self.streamState = .connecting }
+        
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            
-            // Save current Mac volume
-            self.savedVolume = self.getCurrentVolume()
             
             // Kill anything on port
             self.killPort(self.port)
@@ -78,17 +84,20 @@ class SonosTapStreamer: ObservableObject {
             usleep(500_000)
             self.sonosPlay()
             
-            // Mute Mac speakers
-            self.setSystemVolume(0)
+            // Audio taps capture at system level - no need to mute
+            // User controls Mac volume independently
             
             DispatchQueue.main.async {
                 self.isStreaming = true
+                self.streamState = .streaming
             }
         }
     }
     
     func stop() {
         guard isStreaming else { return }
+        
+        DispatchQueue.main.async { self.streamState = .stopping }
         
         // Stop Sonos
         sonosStop()
@@ -110,11 +119,9 @@ class SonosTapStreamer: ObservableObject {
         
         killPort(port)
         
-        // Restore Mac volume
-        setSystemVolume(savedVolume)
-        
         DispatchQueue.main.async {
             self.isStreaming = false
+            self.streamState = .idle
         }
     }
     
