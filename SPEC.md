@@ -1,157 +1,78 @@
-# SonosTap - macOS Menu Bar Audio Streaming App
+# SonosTap — macOS Menu Bar App
 
-## What It Does
-A native macOS menu bar app that captures system audio using Core Audio Taps (macOS 14.4+) and streams it to a Sonos speaker on the local network via UPnP/HTTP. One click to enable, one click to disable and restore normal audio.
+A menu bar app that streams all Mac system audio to a Sonos speaker with one click.
 
 ## Architecture
 
-### Core Audio Tap (macOS 14.4+)
-Use `CATapDescription` + `AudioHardwareCreateProcessTap` to tap system audio WITHOUT needing virtual audio devices (no BlackHole, no Loopback). This is Apple's official API for capturing audio from apps.
+### Core Audio Capture (sonostap_pcm)
+Already built and working at `./sonostap_pcm`. Captures ALL system audio via Core Audio Taps (CATapDescription), outputs raw PCM s16le 48kHz stereo to stdout. muteBehavior = .unmuted (local speakers still work).
 
-Key reference: https://github.com/insidegui/AudioCap by @insidegui
+### Stream Server (stream_server.py)  
+Already built and working at `./stream_server.py`. Reads PCM stdin, encodes to MP3 via ffmpeg subprocess, serves HTTP on port 8889 to multiple clients.
 
-The flow:
-1. Get the default system output device's AudioObjectID
-2. Create a CATapDescription for ALL system audio (stereo mixdown)  
-3. Create an aggregate device with the tap attached
-4. Set up an AudioDeviceIOProc callback to receive PCM audio buffers
-5. Encode to MP3 in real-time and serve via HTTP
-6. Tell Sonos to play from the HTTP stream
+### Menu Bar App (NEW — build this)
+A SwiftUI menu bar app (no dock icon) with:
 
-### Menu Bar UI (SwiftUI)
-- Menu bar icon: speaker icon (changes when streaming)
-- Click shows popover with:
-  - "Stream to Sonos" toggle button
-  - Discovered Sonos speakers list (auto-discovered via SSDP/UPnP)
-  - Volume slider (optional)
-  - Status text
-- When enabled: creates the audio tap, starts HTTP server, tells Sonos to play
-- When disabled: stops Sonos, tears down tap, everything back to normal
+1. **Menu bar icon**: Speaker icon (speaker.wave.2) when streaming, speaker.slash when off
+2. **Click toggles streaming on/off**
+3. **On enable**: 
+   - Detect local LAN IP automatically (not hardcoded!)
+   - Launch sonostap_pcm piped to stream_server.py as child processes
+   - Wait 3 seconds for server to start
+   - Send UPnP SOAP to Sonos at 10.10.0.76:1400 to SetAVTransportURI + Play
+   - URI: x-rincon-mp3radio://<LOCAL_IP>:8889/stream
+4. **On disable**:
+   - Send UPnP SOAP Stop to Sonos
+   - Kill child processes (sonostap_pcm, stream_server.py, ffmpeg)
+5. **Right-click menu** (or long-press):
+   - "Streaming to Sonos ✓" / "Stopped" status
+   - "Quit SonosTap"
 
-### Sonos Discovery & Control
-- SSDP multicast discovery (239.255.255.250:1900) for Sonos speakers
-- UPnP AVTransport control:
-  - SetAVTransportURI → point to our HTTP MP3 stream
-  - Play / Stop / SetVolume
-- S1 (Play:1) speakers use standard UPnP, NOT the new Sonos S2 API
+### Key Files (already working, bundle with the app)
+- `sonostap_pcm` — compiled binary, captures system audio
+- `stream_server.py` — Python HTTP streaming server  
+- Both in the same directory as the app or in Resources/
 
-### HTTP Audio Server
-- Embedded HTTP server on a random high port
-- Serves MP3 stream (Icecast-compatible headers)
-- Single client (the Sonos speaker)
-- Uses lame/AudioToolbox for MP3 encoding, or raw PCM → WAV if simpler
-
-## File Structure
+### Build
+SwiftUI app, compile with:
 ```
-SonosTap/
-├── Package.swift               # Swift Package Manager
-├── Sources/
-│   └── SonosTap/
-│       ├── App.swift           # @main, MenuBarExtra
-│       ├── AudioTap.swift      # CATapDescription, aggregate device, PCM capture
-│       ├── AudioEncoder.swift  # PCM → MP3 encoding (AudioToolbox AAC or raw WAV)
-│       ├── StreamServer.swift  # HTTP server serving audio stream
-│       ├── SonosDiscovery.swift # SSDP discovery of Sonos speakers
-│       ├── SonosControl.swift  # UPnP AVTransport control
-│       ├── MenuBarView.swift   # SwiftUI popover UI
-│       └── CoreAudioUtils.swift # From AudioCap reference
+swiftc -framework SwiftUI -framework AppKit -framework Foundation SonosTapApp.swift -o SonosTapApp
 ```
 
-## Requirements
-- macOS 14.4+ (for CATapDescription API)
-- Swift 5.9+
-- No external dependencies (pure Apple frameworks)
-- Must work as a command-line tool first (for testing), then menu bar app
+Or as an Xcode-free .app bundle.
 
-## Phase 1: CLI Proof of Concept
-Build a command-line tool first that:
-1. Creates a Core Audio Tap for system audio
-2. Encodes to MP3/WAV 
-3. Serves via HTTP
-4. Sends UPnP commands to Sonos at 10.10.0.76 (known IP)
-5. Audio plays through Sonos
+### Sonos UPnP Commands
 
-## Phase 2: Menu Bar App
-Wrap in SwiftUI MenuBarExtra with discovery, toggle, etc.
+SetAVTransportURI:
+```xml
+POST http://10.10.0.76:1400/MediaRenderer/AVTransport/Control
+SOAPACTION: "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI"
 
-## Key Implementation Notes
-
-### The AudioCap Pattern (from insidegui/AudioCap)
-```swift
-// 1. Get system output device
-let systemOutputID = try AudioDeviceID.readDefaultSystemOutputDevice()
-let outputUID = try systemOutputID.readDeviceUID()
-
-// 2. Create tap for ALL processes (system audio)
-// For system-wide: use all audio process object IDs
-let processIDs = try AudioObjectID.readProcessList()
-let tapDescription = CATapDescription(stereoMixdownOfProcesses: processIDs)
-tapDescription.uuid = UUID()
-tapDescription.muteBehavior = .unmuted  // Don't mute local audio!
-
-// 3. Create process tap
-var tapID: AudioObjectID = .unknown
-AudioHardwareCreateProcessTap(tapDescription, &tapID)
-
-// 4. Create aggregate device with tap
-let description: [String: Any] = [
-    kAudioAggregateDeviceNameKey: "SonosTap",
-    kAudioAggregateDeviceUIDKey: UUID().uuidString,
-    kAudioAggregateDeviceMainSubDeviceKey: outputUID,
-    kAudioAggregateDeviceIsPrivateKey: true,
-    kAudioAggregateDeviceIsStackedKey: false,
-    kAudioAggregateDeviceTapAutoStartKey: true,
-    kAudioAggregateDeviceSubDeviceListKey: [
-        [kAudioSubDeviceUIDKey: outputUID]
-    ],
-    kAudioAggregateDeviceTapListKey: [
-        [kAudioSubTapDriftCompensationKey: true,
-         kAudioSubTapUIDKey: tapDescription.uuid.uuidString]
-    ]
-]
-AudioHardwareCreateAggregateDevice(description as CFDictionary, &aggregateDeviceID)
-
-// 5. Read tap format
-let format = try tapID.readAudioTapStreamBasicDescription()
-
-// 6. Set up IO proc to receive audio
-AudioDeviceCreateIOProcIDWithBlock(&deviceProcID, aggregateDeviceID, queue) { 
-    inNow, inInputData, inInputTime, outOutputData, inOutputTime in
-    // inInputData contains the captured audio buffers
-    // Encode and send to HTTP stream
-}
-AudioDeviceStart(aggregateDeviceID, deviceProcID)
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+<s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+<InstanceID>0</InstanceID>
+<CurrentURI>x-rincon-mp3radio://<IP>:8889/stream</CurrentURI>
+<CurrentURIMetaData></CurrentURIMetaData>
+</u:SetAVTransportURI></s:Body></s:Envelope>
 ```
 
-### Sonos S1 UPnP Control
-```bash
-# SetAVTransportURI
-curl -X POST http://SONOS_IP:1400/MediaRenderer/AVTransport/Control \
-  -H 'Content-Type: text/xml; charset="utf-8"' \
-  -H 'SOAPACTION: "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI"' \
-  -d '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID><CurrentURI>http://MAC_IP:PORT/stream.mp3</CurrentURI><CurrentURIMetaData></CurrentURIMetaData></u:SetAVTransportURI></s:Body></s:Envelope>'
-
-# Play
-curl -X POST http://SONOS_IP:1400/MediaRenderer/AVTransport/Control \
-  -H 'SOAPACTION: "urn:schemas-upnp-org:service:AVTransport:1#Play"' \
-  -d '...Play action...'
+Play:
+```xml
+SOAPACTION: "urn:schemas-upnp-org:service:AVTransport:1#Play"
+<u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+<InstanceID>0</InstanceID><Speed>1</Speed></u:Play>
 ```
 
-### Permission
-The app needs "Audio Recording" permission (NSAudioCaptureUsageDescription in Info.plist).
-On first run, macOS will prompt the user to allow it.
+Stop:
+```xml
+SOAPACTION: "urn:schemas-upnp-org:service:AVTransport:1#Stop"
+<u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+<InstanceID>0</InstanceID></u:Stop>
+```
 
-## Sonos Speaker Details
-- IP: 10.10.0.76 (already known, discovered earlier)
-- Port: 1400 (standard Sonos UPnP)
-- Type: Sonos Play:1 (S1)
-- Mac's IP on same network: 10.10.0.153
-
-## CRITICAL: Audio Format
-Sonos S1 speakers support:
-- MP3 (preferred - low latency, well supported)
-- WAV/PCM (higher bandwidth but simpler)
-- AAC (good but more complex)
-- FLAC (overkill for streaming)
-
-Use WAV/PCM for simplicity in Phase 1, then optimize to MP3 if needed.
+### Requirements
+- No Xcode project needed, single Swift file
+- No hardcoded IPs except Sonos (10.10.0.76)
+- Auto-detect Mac LAN IP
+- Bundle helper binaries (sonostap_pcm + stream_server.py) or expect them in same directory
+- Python3 and ffmpeg expected at /opt/homebrew/bin/

@@ -230,16 +230,13 @@ func sonosSetURI(_ sonosIP: String, streamURL: String) {
     </s:Envelope>
     """.data(using: .utf8)
 
-    let sem = DispatchSemaphore(value: 0)
     URLSession.shared.dataTask(with: request) { data, response, error in
         if let error = error {
             print("SetURI error: \(error)")
         } else if let data = data {
             print("SetURI response: \(String(data: data, encoding: .utf8) ?? "nil")")
         }
-        sem.signal()
     }.resume()
-    sem.wait()
 }
 
 func sonosPlay(_ sonosIP: String) {
@@ -260,16 +257,13 @@ func sonosPlay(_ sonosIP: String) {
     </s:Envelope>
     """.data(using: .utf8)
 
-    let sem = DispatchSemaphore(value: 0)
     URLSession.shared.dataTask(with: request) { data, response, error in
         if let error = error {
             print("Play error: \(error)")
         } else if let data = data {
             print("Play response: \(String(data: data, encoding: .utf8) ?? "nil")")
         }
-        sem.signal()
     }.resume()
-    sem.wait()
 }
 
 func sonosStop(_ sonosIP: String) {
@@ -289,16 +283,13 @@ func sonosStop(_ sonosIP: String) {
     </s:Envelope>
     """.data(using: .utf8)
 
-    let sem = DispatchSemaphore(value: 0)
     URLSession.shared.dataTask(with: request) { data, response, error in
         if let error = error {
             print("Stop error: \(error)")
         } else {
             print("Sonos stopped")
         }
-        sem.signal()
     }.resume()
-    sem.wait()
 }
 
 // MARK: - Main
