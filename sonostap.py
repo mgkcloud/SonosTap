@@ -3,17 +3,17 @@
 SonosTap — Stream your Mac's system audio to Sonos speakers.
 
 Uses audiotee (Core Audio Taps) to capture system audio without
-virtual audio devices, encodes to MP3 via ffmpeg, and streams
+virtual audio devices, streams lossless audio
 to any Sonos speaker on the network via UPnP.
 
 Requirements:
   - macOS 14.2+ (Sonoma)
   - audiotee binary (brew install or build from source)
-  - ffmpeg with libmp3lame
+  - ffmpeg (only needed for --lossy mode)
   - Terminal.app must have Screen & Audio Recording permission
 
 Usage:
-  sonostap start [--sonos IP] [--port PORT] [--bitrate RATE]
+  sonostap start [--sonos IP] [--port PORT] [--lossy] [--bitrate RATE]
   sonostap stop
   sonostap status
   sonostap discover
@@ -39,7 +39,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PID_FILE = Path.home() / ".sonostap.pid"
 STATE_FILE = Path.home() / ".sonostap.json"
 DEFAULT_PORT = 8889
@@ -323,6 +323,105 @@ class StreamServer:
         threading.Thread(target=self.broadcast_loop, daemon=True).start()
         self.serve()
 
+
+class LosslessStreamServer:
+    """Lossless WAV streaming server: reads PCM from audiotee via stdin,
+    wraps in WAV headers, broadcasts to HTTP clients. No ffmpeg needed."""
+
+    def __init__(self, port, sample_rate, channels, stdin_pipe):
+        self.port = port
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.stdin_pipe = stdin_pipe
+        self.clients = []
+        self.lock = threading.Lock()
+        self.running = True
+        self.bits_per_sample = 16
+        self.byte_rate = sample_rate * channels * 2
+        self.block_align = channels * 2
+
+    def wav_header(self):
+        """Generate WAV header for streaming (max length)."""
+        data_size = 0x7FFFFFFF
+        header = struct.pack('<4sI4s', b'RIFF', data_size + 36, b'WAVE')
+        header += struct.pack('<4sIHHIIHH', b'fmt ', 16,
+                             1, self.channels, self.sample_rate,
+                             self.byte_rate, self.block_align,
+                             self.bits_per_sample)
+        header += struct.pack('<4sI', b'data', data_size)
+        return header
+
+    def broadcast_loop(self):
+        while self.running:
+            chunk = self.stdin_pipe.read(4096)
+            if not chunk:
+                break
+            with self.lock:
+                dead = []
+                for i, client in enumerate(self.clients):
+                    try:
+                        client.sendall(chunk)
+                    except Exception:
+                        dead.append(i)
+                for i in reversed(dead):
+                    try:
+                        self.clients[i].close()
+                    except Exception:
+                        pass
+                    self.clients.pop(i)
+
+    def handle_client(self, conn, addr):
+        try:
+            conn.recv(4096)
+            response = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: audio/wav\r\n"
+                "Connection: close\r\n"
+                "Cache-Control: no-cache, no-store\r\n"
+                "Accept-Ranges: none\r\n"
+                "\r\n"
+            )
+            conn.sendall(response.encode())
+            conn.sendall(self.wav_header())
+            with self.lock:
+                self.clients.append(conn)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def serve(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.settimeout(1)
+        self.sock.bind(("0.0.0.0", self.port))
+        self.sock.listen(5)
+        while self.running:
+            try:
+                conn, addr = self.sock.accept()
+                threading.Thread(target=self.handle_client, args=(conn, addr), daemon=True).start()
+            except socket.timeout:
+                continue
+
+    def stop(self):
+        self.running = False
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+        with self.lock:
+            for c in self.clients:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self.clients.clear()
+
+    def run(self):
+        threading.Thread(target=self.broadcast_loop, daemon=True).start()
+        self.serve()
+
 # ─── Process Management ───────────────────────────────────────
 
 def find_audiotee():
@@ -386,6 +485,7 @@ def kill_existing():
     # Also kill orphaned processes
     subprocess.run(["pkill", "-f", "audiotee.*stereo"], capture_output=True)
     subprocess.run(["pkill", "-f", "ffmpeg.*libmp3lame.*pipe"], capture_output=True)
+    subprocess.run(["pkill", "-f", "stream_server_lossless"], capture_output=True)
     try:
         STATE_FILE.unlink()
         PID_FILE.unlink()
@@ -458,7 +558,12 @@ def cmd_start(args):
     info("Audio capture started")
 
     # Start stream server
-    server = StreamServer(port, DEFAULT_SAMPLE_RATE, 2, args.bitrate, audiotee_proc.stdout)
+    if args.lossy:
+        server = StreamServer(port, DEFAULT_SAMPLE_RATE, 2, args.bitrate, audiotee_proc.stdout)
+        info(f"Encoding: {C.YELLOW}MP3 {args.bitrate}{C.RESET} (lossy)")
+    else:
+        server = LosslessStreamServer(port, DEFAULT_SAMPLE_RATE, 2, audiotee_proc.stdout)
+        info(f"Encoding: {C.GREEN}Lossless WAV{C.RESET} (48kHz/16-bit PCM)")
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
     info("Stream server started")
@@ -467,7 +572,10 @@ def cmd_start(args):
     time.sleep(2)
 
     # Tell Sonos to play
-    stream_url = f"x-rincon-mp3radio://{lan_ip}:{port}/stream"
+    if args.lossy:
+        stream_url = f"x-rincon-mp3radio://{lan_ip}:{port}/stream"
+    else:
+        stream_url = f"http://{lan_ip}:{port}/stream.wav"
     try:
         sonos_set_stream(sonos_ip, stream_url)
         time.sleep(1)
@@ -574,6 +682,7 @@ def main():
     p_start = sub.add_parser("start", help="Start streaming")
     p_start.add_argument("--sonos", help="Sonos speaker IP (auto-discover if omitted)")
     p_start.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"HTTP port (default: {DEFAULT_PORT})")
+    p_start.add_argument("--lossy", action="store_true", help="Use MP3 encoding instead of lossless WAV")
     p_start.add_argument("--bitrate", default=DEFAULT_BITRATE, help=f"MP3 bitrate (default: {DEFAULT_BITRATE})")
 
     sub.add_parser("stop", help="Stop streaming")
